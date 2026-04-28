@@ -1,6 +1,7 @@
 notebooks
 build
 *.egg-info
+*.so
 __pycache__
 .vscode
 output
