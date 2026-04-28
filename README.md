@@ -73,6 +73,33 @@ Run the following command to reproduce the results of Table 1 in the [paper](htt
 bash train.sh reproduceMain
 ```
 
+## SatSplat experiment harness
+
+This fork keeps local research instrumentation inside the EOGS submodule. The default config preserves vendored EOGS behavior:
+
+```bash
+python src/gaussiansplatting/train.py --source_path data/affine/JAX_004 --model_path output/JAX_004
+```
+
+Typed experiment config can be supplied with `--experiment_config`:
+
+```bash
+python src/gaussiansplatting/train.py \
+  --source_path data/affine/JAX_004 \
+  --model_path output/JAX_004_gsplat_probe \
+  --experiment_config configs/experiment/gsplat_projection_probe.json
+```
+
+The active resolved config is written to `experiment_config.json` under the run output directory. The config schema currently has four sections:
+
+* `render`: backend selection. `diff_gaussian` is the default; `gsplat` is opt-in and imports gsplat only when selected.
+* `camera`: camera/shadow semantic variants under study. `vendored` keeps original EOGS behavior; `chart`, `reprojection`, and `invert_z` enable chart/reprojection experiments. Shadow modes include `vendored`, `roundtrip_guard`, `invertz_basis_only`, and `satsplat_invert_z`.
+* `diagnostics`: step-gated JSONL/PT outputs for loss schedule, render support, prune-boundary, and support-trace experiments. `loss_schedule.jsonl` records each loss term's active state, raw value, weight, weighted contribution, and total-loss residual.
+* `pruning`: typed prune controls. The default keeps the vendored opacity-logit threshold of `-6.0`.
+* `loss_schedule`: typed start/weight overrides for EOGS loss terms.
+
+Environment overrides are supported for compatibility with older probes: `EOGS_EXPERIMENT_CONFIG`, `EOGS_RENDER_BACKEND`, `EOGS_GSPLAT_PATH`, `EOGS_GSPLAT_PROJECTION_DIAGNOSTICS`, `EOGS_CAMERA_SEMANTICS`, `EOGS_CAMERA_SEMANTIC_SWAPS`, `EOGS_SHADOW_SEMANTICS`, `EOGS_DIAGNOSTICS`, `EOGS_DIAGNOSTIC_STEPS`, `EOGS_DIAGNOSTICS_DIR`, `EOGS_RENDER_DIAGNOSTICS`, `EOGS_PRUNE_DIAGNOSTICS`, `EOGS_SUPPORT_TRACE`, `EOGS_PRUNE_LOGIT_THRESHOLD`, `EOGS_PRUNE_START_ITER`, `EOGS_PRUNE_STOP_AFTER_ITER`, and `EOGS_DISABLE_PRUNE`. Legacy names such as `EOGS_RENDER_DIAG_STEPS`, `EOGS_PRUNE_BOUNDARY_DIAG_STEPS`, and `EOGS_SUPPORT_TRACE_DIAG_STEPS` are mapped into the same typed diagnostics config.
+
 # FAQ
 
 > [!TIP]

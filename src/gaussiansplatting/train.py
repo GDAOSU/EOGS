@@ -23,6 +23,14 @@ from utils.image_utils import psnr
 from utils.sh_utils import SH2RGB, RGB2SH
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
+from experiment import ExperimentConfig, ShadowSemantics, set_active_camera_semantics
+from experiment.diagnostics import (
+    diagnostics_dir,
+    write_loss_schedule_diagnostics,
+    write_prune_boundary_diagnostics,
+    write_render_diagnostics,
+    write_support_trace_diagnostics,
+)
 import iio
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -31,7 +39,18 @@ except ImportError:
     TENSORBOARD_FOUND = False
 from scene.cameras import AffineCamera
 
-def render_resample_virtual_camera(virtual_camera, cam2virt, rendered_uva, gaussians, pipe, background, return_extra=False):
+def render_resample_virtual_camera(
+    virtual_camera,
+    cam2virt,
+    rendered_uva,
+    gaussians,
+    pipe,
+    background,
+    actual_camera=None,
+    return_extra=False,
+    sampled_depth_basis="altitude",
+    max_altitude=None,
+):
     '''
     INPUTS:
         - virtual_camera: the camera from which we render the scene
@@ -45,10 +64,27 @@ def render_resample_virtual_camera(virtual_camera, cam2virt, rendered_uva, gauss
     '''
     # Step 1. Render the scene from the virtual camera pov
     # the virtual_render_pkg is now a (H,W,3+1) tensor with channels RGB+altitude
-    virtual_render_pkg = render(virtual_camera, gaussians, pipe, background)["render"]
+    virtual_render_state = render(virtual_camera, gaussians, pipe, background)
+    virtual_render_pkg, _, _, _ = _resolve_render_outputs(virtual_render_state)
+    if sampled_depth_basis == "invert_z":
+        if max_altitude is None:
+            raise ValueError("max_altitude is required for sampled_depth_basis='invert_z'")
+        virtual_render_pkg = virtual_render_pkg.clone()
+        virtual_render_pkg[3] = max_altitude - virtual_render_pkg[3]
+    elif sampled_depth_basis != "altitude":
+        raise ValueError(f"Unsupported sampled_depth_basis '{sampled_depth_basis}'")
 
     # Step 2. Use the coordinate transformation to reproject the actual image to the virtual image
-    virtual_uv = torch.einsum('...ij,...j->...i', cam2virt, rendered_uva)[...,:2]
+    if cam2virt is not None:
+        virtual_uv = torch.einsum('...ij,...j->...i', cam2virt, rendered_uva)[...,:2]
+    else:
+        if actual_camera is None:
+            raise ValueError("actual_camera is required when cam2virt is None")
+        dst_chart = getattr(actual_camera, "chart_affine", actual_camera.world_view_transform)
+        src_chart = getattr(virtual_camera, "chart_affine", virtual_camera.world_view_transform)
+        rendered_uva1 = torch.cat([rendered_uva, torch.ones_like(rendered_uva[..., :1])], dim=-1)
+        projected = rendered_uva1 @ torch.linalg.inv(dst_chart) @ src_chart
+        virtual_uv = projected[..., :2]
 
     # Step 3. Sample the virtual image at the reprojected coordinates
     virtual_render_pkg_sample = torch.nn.functional.grid_sample(
@@ -65,6 +101,29 @@ def render_resample_virtual_camera(virtual_camera, cam2virt, rendered_uva, gauss
         return virtual_rgb_sample, virtual_altitude_sample, virtual_uv, virtual_render_pkg
     return virtual_rgb_sample, virtual_altitude_sample, virtual_uv
 
+
+def _resolve_render_outputs(render_output):
+    if isinstance(render_output, dict):
+        render_tensor = render_output["render"]
+        raw_render = render_output.get("rgb")
+        altitude_render = render_output.get("depth")
+        accumulated_opacity_render = render_output.get("accumulated_opacity")
+    else:
+        render_tensor = render_output
+        raw_render = None
+        altitude_render = None
+        accumulated_opacity_render = None
+
+    if raw_render is None:
+        raw_render = render_tensor[:3]
+    if altitude_render is None:
+        altitude_render = render_tensor[3]
+    if accumulated_opacity_render is None and render_tensor.shape[0] > 4:
+        accumulated_opacity_render = render_tensor[4]
+
+    return render_tensor, raw_render, altitude_render, accumulated_opacity_render
+
+
 @torch.no_grad()
 def render_all_views(cameras, gaussians, pipe, bg=None, override_color=None):
     if bg is None:
@@ -76,9 +135,8 @@ def render_all_views(cameras, gaussians, pipe, bg=None, override_color=None):
         bg[3] = viewpoint_cam.altitude_bounds[0].item()
         bg[4] = 0.0
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, override_color=override_color)
-        raw_render = render_pkg["render"][:3]
-        altitude_render = render_pkg["render"][3]
-        rendered_uva = torch.stack(viewpoint_cam.UV_grid+(altitude_render,), dim=-1)
+        _, raw_render, altitude_render, _ = _resolve_render_outputs(render_pkg)
+        rendered_uva = viewpoint_cam.build_rendered_uva_for_reprojection(altitude_render)
 
         sun_camera, camera_to_sun = viewpoint_cam.get_sun_camera()
         _, sun_altitude_sample, _ = render_resample_virtual_camera(
@@ -88,6 +146,7 @@ def render_all_views(cameras, gaussians, pipe, bg=None, override_color=None):
             gaussians=gaussians,
             pipe=pipe,
             background=bg,
+            actual_camera=viewpoint_cam,
         )
         sun_altitude_diff = altitude_render - sun_altitude_sample
 
@@ -108,9 +167,37 @@ def render_all_views(cameras, gaussians, pipe, bg=None, override_color=None):
 
     return out
 
-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
+def training(
+    dataset,
+    opt,
+    pipe,
+    testing_iterations,
+    saving_iterations,
+    checkpoint_iterations,
+    checkpoint,
+    debug_from,
+    experiment_config=None,
+):
+    experiment_config = experiment_config or ExperimentConfig.from_env()
+    experiment_config.apply_loss_schedule_overrides(opt)
+    pipe.experiment_config = experiment_config
+    pipe.render_backend = experiment_config.render.backend.value
+    pipe.gsplat_path = experiment_config.render.gsplat_path
+    pipe.collect_projection_diagnostics = experiment_config.render.collect_projection_diagnostics
+    set_active_camera_semantics(experiment_config.camera)
+
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
+    experiment_config = experiment_config.with_loss_schedule_from(opt)
+    experiment_config.write_json(os.path.join(dataset.model_path, "experiment_config.json"))
+    print(
+        "EOGS experiment: "
+        f"render={experiment_config.render.backend.value}, "
+        f"camera={experiment_config.camera.mode.value}, "
+        f"shadow={experiment_config.camera.shadow.value}, "
+        f"prune_logit_threshold={experiment_config.pruning.logit_threshold}, "
+        f"diagnostics={'on' if experiment_config.diagnostics.enabled else 'off'}"
+    )
     gaussians = GaussianModel(dataset.sh_degree)
     scene = Scene(dataset, gaussians)
     gaussians.training_setup(opt)
@@ -159,11 +246,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         bg[4] = 0.0
 
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg)
-        raw_render = render_pkg["render"][:3]
-        altitude_render = render_pkg["render"][3]
-        accumulated_opacity_render = render_pkg["render"][4]
+        _, raw_render, altitude_render, accumulated_opacity_render = _resolve_render_outputs(render_pkg)
 
-        rendered_uva = torch.stack(viewpoint_cam.UV_grid+(altitude_render,), dim=-1)
+        rendered_uva = viewpoint_cam.build_rendered_uva_for_reprojection(altitude_render)
 
         # Initialize all extra losses to zero
         L_opacity = 0
@@ -183,15 +268,64 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         # Sun camera rendering and losses
         if iteration > opt.iterstart_shadowmapping:
-            sun_camera, camera_to_sun = viewpoint_cam.get_sun_camera()
-            sun_rgb_sample, sun_altitude_sample, sun_uv = render_resample_virtual_camera(
-                virtual_camera=sun_camera,
-                cam2virt=camera_to_sun,
-                rendered_uva=rendered_uva,
-                gaussians=gaussians,
-                pipe=pipe,
-                background=bg,
-            )
+            shadow_semantics = experiment_config.camera.shadow
+            if shadow_semantics == ShadowSemantics.VENDORED:
+                sun_camera, camera_to_sun = viewpoint_cam.get_sun_camera()
+                sun_rgb_sample, sun_altitude_sample, sun_uv = render_resample_virtual_camera(
+                    virtual_camera=sun_camera,
+                    cam2virt=camera_to_sun,
+                    rendered_uva=rendered_uva,
+                    gaussians=gaussians,
+                    pipe=pipe,
+                    background=bg,
+                    actual_camera=viewpoint_cam,
+                )
+            elif shadow_semantics == ShadowSemantics.ROUNDTRIP_GUARD:
+                sun_camera, camera_to_sun = viewpoint_cam.get_sun_camera()
+                max_altitude = viewpoint_cam.altitude_bounds[1]
+                guarded_altitude_render = max_altitude - (max_altitude - altitude_render)
+                guarded_rendered_uva = viewpoint_cam.build_rendered_uva_for_reprojection(guarded_altitude_render)
+                sun_rgb_sample, sun_altitude_sample, sun_uv = render_resample_virtual_camera(
+                    virtual_camera=sun_camera,
+                    cam2virt=camera_to_sun,
+                    rendered_uva=guarded_rendered_uva,
+                    gaussians=gaussians,
+                    pipe=pipe,
+                    background=bg,
+                    actual_camera=viewpoint_cam,
+                )
+            elif shadow_semantics == ShadowSemantics.INVERTZ_BASIS_ONLY:
+                sun_camera, camera_to_sun = viewpoint_cam.get_sun_camera()
+                max_altitude = viewpoint_cam.altitude_bounds[1]
+                shadow_rendered_uva = viewpoint_cam.build_shadow_rendered_uva_for_reprojection(altitude_render)
+                sun_rgb_sample, sun_depth_sample, sun_uv = render_resample_virtual_camera(
+                    virtual_camera=sun_camera,
+                    cam2virt=camera_to_sun,
+                    rendered_uva=shadow_rendered_uva,
+                    gaussians=gaussians,
+                    pipe=pipe,
+                    background=bg,
+                    actual_camera=viewpoint_cam,
+                    sampled_depth_basis="invert_z",
+                    max_altitude=max_altitude,
+                )
+                sun_altitude_sample = max_altitude - sun_depth_sample
+            elif shadow_semantics == ShadowSemantics.SATSPLAT_INVERT_Z:
+                shadow_main_camera = viewpoint_cam.get_shadow_main_camera()
+                shadow_rendered_uva = viewpoint_cam.build_shadow_rendered_uva_for_reprojection(altitude_render)
+                shadow_sun_camera = viewpoint_cam.get_shadow_sun_camera()
+                sun_rgb_sample, sun_depth_sample, sun_uv = render_resample_virtual_camera(
+                    virtual_camera=shadow_sun_camera,
+                    cam2virt=None,
+                    rendered_uva=shadow_rendered_uva,
+                    gaussians=gaussians,
+                    pipe=pipe,
+                    background=bg,
+                    actual_camera=shadow_main_camera,
+                )
+                sun_altitude_sample = viewpoint_cam.altitude_bounds[1] - sun_depth_sample
+            else:
+                raise ValueError(f"Unsupported shadow semantics '{shadow_semantics}'")
             sun_altitude_diff = altitude_render - sun_altitude_sample
             if iteration > opt.iterstart_L_sun_resample:
                 sun_rgb_diff_map = raw_render - sun_rgb_sample
@@ -211,6 +345,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 gaussians=gaussians,
                 pipe=pipe,
                 background=bg,
+                actual_camera=viewpoint_cam,
             )
             new_altitude_diff = altitude_render - new_altitude_sample
             new_rgb_diff_map = raw_render - new_rgb_sample
@@ -280,6 +415,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             + opt.w_L_translucentshadows * L_translucentshadows
             + opt.w_L_accumulated_opacity * L_accumulated_opacity
         )
+        loss_values_for_diag = {
+            "photometric": Lphotometric,
+            "l1": Ll1,
+            "altitude_reference": L_altitude_reference,
+            "opacity": L_opacity,
+            "sun_altitude_resample": L_sun_altitude_resample,
+            "sun_rgb_resample": L_sun_rgb_resample,
+            "new_altitude_resample": L_new_altitude_resample,
+            "new_rgb_resample": L_new_rgb_resample,
+            "TV_altitude": L_TV_altitude,
+            "erank": L_erank,
+            "nll": L_nll,
+            "translucent_shadows": L_translucentshadows,
+            "accumulated_opacity": L_accumulated_opacity,
+        }
         # # Add a high constrast loss
         # inverse_constrast = 0.045
         # inverse_brightness = 0.045
@@ -320,6 +470,17 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 tb_writer.add_scalar('L_TV_altitude', L_TV_altitude, iteration) 
                 tb_writer.add_scalar('L_altitude_reference', L_altitude_reference, iteration)
                 tb_writer.add_scalar('L_erank', L_erank, iteration)
+
+            if experiment_config.diagnostics.should_record(iteration):
+                diag_dir = diagnostics_dir(scene.model_path, experiment_config.diagnostics.output_dir)
+                if experiment_config.diagnostics.loss_schedule:
+                    write_loss_schedule_diagnostics(
+                        diag_dir=diag_dir,
+                        iteration=iteration,
+                        loss_schedule=experiment_config.loss_schedule,
+                        loss_values=loss_values_for_diag,
+                        total_loss=loss,
+                    )
 
             # Color normalization before saving for the last time
             if iteration == opt.iterations:
@@ -396,8 +557,48 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 color_correction_optimizer.zero_grad(set_to_none = True)
             
             # Pruining
-            transparent_mask = gaussians._opacity.squeeze() < -6.0
-            if transparent_mask.any():
+            transparent_mask = gaussians._opacity.squeeze() < experiment_config.pruning.logit_threshold
+            transparent_count_preprune = int(transparent_mask.sum().item())
+            prune_enabled_now = experiment_config.pruning.active_at(iteration)
+            post_prune_count = (
+                int(gaussians._xyz.shape[0]) - transparent_count_preprune
+                if transparent_mask.any() and prune_enabled_now
+                else int(gaussians._xyz.shape[0])
+            )
+            if experiment_config.diagnostics.should_record(iteration):
+                diag_dir = diagnostics_dir(scene.model_path, experiment_config.diagnostics.output_dir)
+                if experiment_config.diagnostics.render:
+                    write_render_diagnostics(
+                        diag_dir=diag_dir,
+                        iteration=iteration,
+                        backend=experiment_config.render.backend.value,
+                        render_pkg=render_pkg,
+                        accumulated_opacity_render=accumulated_opacity_render,
+                        gaussians=gaussians,
+                        transparent_mask=transparent_mask,
+                    )
+                if experiment_config.diagnostics.support_trace:
+                    write_support_trace_diagnostics(
+                        diag_dir=diag_dir,
+                        iteration=iteration,
+                        backend=experiment_config.render.backend.value,
+                        render_pkg=render_pkg,
+                        gaussians=gaussians,
+                    )
+                if experiment_config.diagnostics.prune_boundary:
+                    write_prune_boundary_diagnostics(
+                        diag_dir=diag_dir,
+                        iteration=iteration,
+                        backend=experiment_config.render.backend.value,
+                        gaussians=gaussians,
+                        render_pkg=render_pkg,
+                        transparent_mask_preprune=transparent_mask,
+                        prune_logit_threshold=experiment_config.pruning.logit_threshold,
+                        post_prune_count=post_prune_count,
+                        topk=experiment_config.diagnostics.tensor_topk,
+                        band=experiment_config.diagnostics.threshold_band,
+                    )
+            if transparent_mask.any() and prune_enabled_now:
                 gaussians.prune_points(transparent_mask)
 
             if iteration == opt.color_reset_iterations:
@@ -543,6 +744,7 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default = None)
+    parser.add_argument("--experiment_config", type=str, default=None)
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
     
@@ -553,7 +755,18 @@ if __name__ == "__main__":
 
     # Start GUI server, configure and run training
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from)
+    experiment_config = ExperimentConfig.from_sources(args.experiment_config)
+    training(
+        lp.extract(args),
+        op.extract(args),
+        pp.extract(args),
+        args.test_iterations,
+        args.save_iterations,
+        args.checkpoint_iterations,
+        args.start_checkpoint,
+        args.debug_from,
+        experiment_config=experiment_config,
+    )
 
     # All done
     print("\nTraining complete.")

@@ -1,0 +1,26 @@
+{
+  "render": {
+    "backend": "diff_gaussian",
+    "collect_projection_diagnostics": false
+  },
+  "camera": {
+    "mode": "chart",
+    "shadow": "satsplat_invert_z",
+    "swaps": ["sun", "random"]
+  },
+  "diagnostics": {
+    "enabled": true,
+    "output_dir": "experiment_diagnostics",
+    "steps": [100, 500, 1000],
+    "loss_schedule": true,
+    "render": true,
+    "prune_boundary": true,
+    "support_trace": false
+  },
+  "pruning": {
+    "enabled": true,
+    "logit_threshold": -6.0,
+    "start_iteration": 1,
+    "stop_after_iteration": null
+  }
+}

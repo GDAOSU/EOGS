@@ -12,14 +12,14 @@
 import torch
 import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+from experiment import ExperimentConfig, RenderBackend
 from scene.gaussian_model import GaussianModel
 from utils.sh_utils import SH2RGB
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None):
-    """
-    Render the scene.
 
-    Background tensor (bg_color) must be on GPU!
+def _render_diff_gaussian(viewpoint_camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, scaling_modifier=1.0, override_color=None):
+    """
+    Original vendored EOGS rasterization path using diff-gaussian-rasterization.
     """
 
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
@@ -95,3 +95,38 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             "visibility_filter" : radii > 0,
             "radii": radii}
 
+
+def _render_backend_from_pipe(pipe):
+    backend = getattr(pipe, "render_backend", None)
+    if backend:
+        return RenderBackend.parse(backend, "pipe.render_backend")
+    return ExperimentConfig.from_env().render.backend
+
+
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None):
+    """
+    Render the scene.
+
+    Background tensor (bg_color) must be on GPU!
+    """
+    backend = _render_backend_from_pipe(pipe)
+    if backend == RenderBackend.GSPLAT:
+        from gaussian_renderer.gsplat_backend import render_gsplat_affine
+
+        return render_gsplat_affine(
+            viewpoint_camera,
+            pc,
+            bg_color,
+            gsplat_path=getattr(pipe, "gsplat_path", None),
+            collect_projection_diagnostics=getattr(pipe, "collect_projection_diagnostics", False),
+            override_color=override_color,
+        )
+
+    return _render_diff_gaussian(
+        viewpoint_camera,
+        pc,
+        pipe,
+        bg_color,
+        scaling_modifier=scaling_modifier,
+        override_color=override_color,
+    )
