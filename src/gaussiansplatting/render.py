@@ -20,6 +20,7 @@ from utils.general_utils import safe_state
 from argparse import ArgumentParser
 from arguments import ModelParams, PipelineParams, get_combined_args
 from gaussian_renderer import GaussianModel
+from experiment import ExperimentConfig, set_active_camera_semantics
 
 from train import render_resample_virtual_camera
 
@@ -179,7 +180,23 @@ def render_set(model_path, name, iteration, views, gaussians, pipeline, backgrou
             f.write(dsm[:, :, 0], 1)
 
 
-def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParams, skip_train : bool, skip_test : bool, opacity_treshold : float = None, resolution: float = 0.5):
+def render_sets(
+    dataset : ModelParams,
+    iteration : int,
+    pipeline : PipelineParams,
+    skip_train : bool,
+    skip_test : bool,
+    opacity_treshold : float = None,
+    resolution: float = 0.5,
+    experiment_config=None,
+):
+    experiment_config = experiment_config or ExperimentConfig.from_env()
+    pipeline.experiment_config = experiment_config
+    pipeline.render_backend = experiment_config.render.backend.value
+    pipeline.gsplat_path = experiment_config.render.gsplat_path
+    pipeline.collect_projection_diagnostics = experiment_config.render.collect_projection_diagnostics
+    set_active_camera_semantics(experiment_config.camera)
+
     with torch.no_grad():
         gaussians = GaussianModel(dataset.sh_degree)
         scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
@@ -216,6 +233,7 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--opacity_treshold", default='')
     parser.add_argument("--res", default=0.5, type=float)
+    parser.add_argument("--experiment_config", type=str, default=None)
     args = get_combined_args(parser)
     print("Rendering " + args.model_path)
 
@@ -225,4 +243,14 @@ if __name__ == "__main__":
         opacity_treshold = float(args.opacity_treshold)
     else:
         opacity_treshold = None
-    render_sets(model.extract(args), args.iteration, pipeline.extract(args), args.skip_train, args.skip_test, opacity_treshold=opacity_treshold, resolution=args.res)
+    experiment_config = ExperimentConfig.from_sources(args.experiment_config)
+    render_sets(
+        model.extract(args),
+        args.iteration,
+        pipeline.extract(args),
+        args.skip_train,
+        args.skip_test,
+        opacity_treshold=opacity_treshold,
+        resolution=args.res,
+        experiment_config=experiment_config,
+    )

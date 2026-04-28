@@ -124,6 +124,7 @@ def compute_mae(pred_dsm_path: str, gt_dir: str, aoi_id: str, enable_vis_mask: b
 def compute_mae_and_save_dsm_diff(pred_dsm_path: str, gt_dir: str, aoi_id: str, out_dir: Optional[str] = None, enable_vis_mask: bool = False, filter_tree: bool = False) -> float:
     mae, diff, rdsm, profile = compute_mae(pred_dsm_path, gt_dir, aoi_id, enable_vis_mask=enable_vis_mask, filter_tree=filter_tree)
     if out_dir is not None:
+        os.makedirs(out_dir, exist_ok=True)
         rdsm_diff_path = os.path.join(out_dir, "{}_rdsm_diff_{}.tif".format(aoi_id, mae))
         with rasterio.open(rdsm_diff_path, 'w', **profile) as dst:
             dst.write(diff, 1)

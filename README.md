@@ -100,6 +100,30 @@ The active resolved config is written to `experiment_config.json` under the run 
 
 Environment overrides are supported for compatibility with older probes: `EOGS_EXPERIMENT_CONFIG`, `EOGS_RENDER_BACKEND`, `EOGS_GSPLAT_PATH`, `EOGS_GSPLAT_PROJECTION_DIAGNOSTICS`, `EOGS_CAMERA_SEMANTICS`, `EOGS_CAMERA_SEMANTIC_SWAPS`, `EOGS_SHADOW_SEMANTICS`, `EOGS_DIAGNOSTICS`, `EOGS_DIAGNOSTIC_STEPS`, `EOGS_DIAGNOSTICS_DIR`, `EOGS_RENDER_DIAGNOSTICS`, `EOGS_PRUNE_DIAGNOSTICS`, `EOGS_SUPPORT_TRACE`, `EOGS_PRUNE_LOGIT_THRESHOLD`, `EOGS_PRUNE_START_ITER`, `EOGS_PRUNE_STOP_AFTER_ITER`, and `EOGS_DISABLE_PRUNE`. Legacy names such as `EOGS_RENDER_DIAG_STEPS`, `EOGS_PRUNE_BOUNDARY_DIAG_STEPS`, and `EOGS_SUPPORT_TRACE_DIAG_STEPS` are mapped into the same typed diagnostics config.
 
+### Local 30k DSM trajectory run
+
+The SatSplat-local 30k DSM trajectory scripts live under `local_scripts/` so the
+experiment platform stays scoped to this EOGS submodule. From the SatSplat repo
+root, a dry run can be inspected with:
+
+```bash
+pixi run -e eogs python thirdparty/EOGS/local_scripts/run_30k_dsm_trajectory.py --dry-run --no-smoke-first
+```
+
+The full gsplat-only run writes to `ignore/EOGS_runs/eogs_gsplat30k_<timestamp>/`:
+
+```bash
+pixi run -e eogs python thirdparty/EOGS/local_scripts/run_30k_dsm_trajectory.py
+```
+
+After or during a resumable run, rebuild the summary products with:
+
+```bash
+pixi run -e eogs python thirdparty/EOGS/local_scripts/collect_30k_metrics.py --run-root ignore/EOGS_runs/<run>
+pixi run -e eogs python thirdparty/EOGS/local_scripts/make_dsm_animation.py --run-root ignore/EOGS_runs/<run>
+pixi run -e eogs python thirdparty/EOGS/local_scripts/make_30k_report.py --run-root ignore/EOGS_runs/<run>
+```
+
 # FAQ
 
 > [!TIP]
