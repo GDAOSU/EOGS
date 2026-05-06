@@ -136,19 +136,12 @@ def render_gsplat_affine(
 
 
 def _import_gsplat(gsplat_path: Optional[str]):
-    candidates = []
     if gsplat_path:
-        candidates.append(Path(gsplat_path).expanduser())
-
-    thirdparty_dir = Path(__file__).resolve().parents[4]
-    candidates.append(thirdparty_dir / "gsplat")
-
-    for candidate in candidates:
+        candidate = Path(gsplat_path).expanduser()
         if candidate.exists():
             candidate_str = str(candidate)
             if candidate_str not in sys.path:
                 sys.path.insert(0, candidate_str)
-            break
 
     try:
         from gsplat.cuda._wrapper import (
@@ -160,7 +153,7 @@ def _import_gsplat(gsplat_path: Optional[str]):
     except ModuleNotFoundError as exc:
         raise RuntimeError(
             "The EOGS gsplat backend was requested, but gsplat could not be imported. "
-            "Install the gsplat Python dependencies or set EOGS_GSPLAT_PATH to a usable checkout."
+            "Install gsplat in the active EOGS environment or set EOGS_GSPLAT_PATH to a usable checkout."
         ) from exc
 
     return fully_fused_projection, isect_tiles, isect_offset_encode, rasterize_to_pixels
